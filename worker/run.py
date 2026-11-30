@@ -4,6 +4,10 @@
     python -m worker shard   --worklist worklist.json --index 0 --of 8 --budget-minutes 140 --dist dist
     python -m worker publish --dist dist --run-id 123
 
+Every command takes `--mode register` for the shareholder-register back-fill (worker/register.py): the worklist is
+`state/register_targets.json` (published by the private repo) minus `state/register_done.json`, shards keep only the
+register pages, batches are named `reg<run id>-s<shard>-c<k>.tar.gz.age` and released as `reg<run id>`.
+
 `shard` writes only encrypted batches (`*.tar.gz.age`, age recipient in AGE_RECIPIENT) and a manifest of
 statuses (no text) to --dist; the plaintext working copy stays on the runner and is deleted.
 """
@@ -12,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -22,7 +27,7 @@ from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import extract, fetch, listing
+from . import extract, fetch, listing, register
 
 ROOT = Path(__file__).resolve().parents[1]
 DONE = ROOT / "state/done.json"
@@ -32,6 +37,11 @@ FINAL = {"ok", "bad_pdf", "gone", "too_large"}      # never retried; "error"/"fo
 CHUNK_FILES = 250
 CHUNK_BYTES = 400_000_000
 KEEP_DAYS = 7
+REG_TARGETS = ROOT / "state/register_targets.json"
+REG_DONE = ROOT / "state/register_done.json"
+REG_KEEP_DAYS = 30          # back-fill batches stay longer: the private ingest can be paused by its Actions quota
+MODES = {"text": {"done": DONE, "prefix": "b", "process": extract.process},
+         "register": {"done": REG_DONE, "prefix": "reg", "process": register.process}}
 
 
 def _now() -> str:
@@ -45,7 +55,45 @@ def recipient() -> str:
     return r
 
 
+def safe_path(p: str) -> bool:
+    """A relative path on cdn.cse.lk: printable, no scheme, no parent-directory segment."""
+    return (0 < len(p) <= 300 and p.isprintable() and "://" not in p and "\\" not in p and "?" not in p
+            and "#" not in p and ".." not in p.split("/"))
+
+
+def register_worklist(targets_path, done_path, max_items: int) -> tuple[list[dict], dict]:
+    """Targets in the published order (newest first) that are not finished. Rows are validated: anything that
+    is not [int id, ticker, cdn path, date] is dropped and counted."""
+    t = json.loads(Path(targets_path).read_text())
+    try:
+        done = json.loads(Path(done_path).read_text())
+    except (OSError, ValueError):
+        done = {}
+    out, bad, seen = [], 0, set()
+    for row in t.get("items", []):
+        ok = (isinstance(row, list) and len(row) >= 3 and isinstance(row[0], int) and isinstance(row[1], str)
+              and isinstance(row[2], str) and safe_path(row[2]) and re.fullmatch(r"[A-Z0-9.]{1,20}", row[1] or ""))
+        if not ok:
+            bad += 1
+            continue
+        if row[0] in seen or str(row[0]) in done:
+            continue
+        seen.add(row[0])
+        url, alt = listing.urls(row[2])
+        out.append({"filing_id": row[0], "symbol": row[1], "kind": "register", "pdf_url": url, "alt_urls": alt,
+                    "upload_date": row[3] if len(row) > 3 and isinstance(row[3], str) else None})
+    stats = {"targets": len(t.get("items", [])), "done": len(done), "remaining": len(out), "invalid": bad,
+             "targets_generated_at": t.get("generated_at")}
+    return out[:max_items], stats
+
+
 def plan(a) -> int:
+    if a.mode == "register":
+        wl, res = register_worklist(REG_TARGETS, REG_DONE, a.max_items)
+        json.dump(wl, open(a.out, "w"))
+        res["this_run"] = len(wl)
+        print(json.dumps(res))
+        return 0
     res = listing.main_plan(fetch.session(), str(DONE), a.out, a.max_items)
     print(json.dumps(res))
     return 0
@@ -98,6 +146,7 @@ def shard(a) -> int:
     it = iter(items)
     cpus = os.cpu_count() or 2
     pool = ProcessPoolExecutor(cpus)
+    process = MODES[a.mode]["process"]
     stop = threading.Event()
 
     def worker():
@@ -118,7 +167,7 @@ def shard(a) -> int:
                 continue
             try:
                 left = max(60, deadline - time.time() + 600)
-                meta = pool.submit(extract.process, {**item, "url_used": used}, pdf, str(work),
+                meta = pool.submit(process, {**item, "url_used": used}, pdf, str(work),
                                    min(900, left)).result()
                 rec = {k: meta.get(k) for k in ("status", "pages_total", "blank_pages", "seconds", "bytes")}
                 rec["ocr_pages"] = len(meta.get("ocr_pages") or [])
@@ -136,7 +185,7 @@ def shard(a) -> int:
         t.join()
     pool.shutdown()
     order = [it_["filing_id"] for it_ in items if manifest.get(str(it_["filing_id"]), {}).get("status") == "ok"]
-    stem = f"b{a.run_id}-s{a.index}"
+    stem = f"{MODES[a.mode]['prefix']}{a.run_id}-s{a.index}"
     assets = _pack(work, order, dist, stem, rcpt)
     shutil.rmtree(work, ignore_errors=True)
     secs = time.time() - t0
@@ -157,7 +206,8 @@ def publish(a) -> int:
     dist = Path(a.dist)
     mans = sorted(dist.rglob("manifest-*.json"))
     assets = sorted(dist.rglob("*.tar.gz.age"))
-    done = json.loads(DONE.read_text()) if DONE.exists() else {}
+    done_path = MODES[a.mode]["done"]
+    done = json.loads(done_path.read_text()) if done_path.exists() else {}
     tot = {"attempted": 0, "ok": 0, "final": 0, "retry": 0, "ocr_filings": 0, "requests": 0, "http_errors": 0,
            "by_kind": {}, "circuit_open": 0, "slowdowns": 0, "shard_seconds": 0}
     for m in mans:
@@ -181,14 +231,16 @@ def publish(a) -> int:
                 tot["retry"] += 1
     tot["error_rate"] = round(tot["http_errors"] / tot["requests"], 4) if tot["requests"] else None
     tot["filings_per_hour"] = round(tot["attempted"] / tot["shard_seconds"] * 3600) if tot["shard_seconds"] else None
-    tag = f"b{a.run_id}"
+    tag = f"{MODES[a.mode]['prefix']}{a.run_id}"
     if assets:
-        _gh("release", "create", tag, *map(str, assets), "--title", f"Batch {a.run_id}",
-            "--notes", "Encrypted page-text batches (age). Removed after 7 days.", "--latest=false")
+        title, days = ((f"Batch {a.run_id}", KEEP_DAYS) if a.mode == "text" else
+                       (f"Register batch {a.run_id}", REG_KEEP_DAYS))
+        _gh("release", "create", tag, *map(str, assets), "--title", title,
+            "--notes", f"Encrypted page-text batches (age). Removed after {days} days.", "--latest=false")
     pruned = prune() if not a.no_prune else 0
-    DONE.parent.mkdir(exist_ok=True)
-    DONE.write_text(json.dumps(dict(sorted(done.items(), key=lambda kv: int(kv[0]))), separators=(",", ":")))
-    rec = {"at": _now(), "run_id": a.run_id, "release": tag if assets else None, "assets": len(assets),
+    done_path.parent.mkdir(exist_ok=True)
+    done_path.write_text(json.dumps(dict(sorted(done.items(), key=lambda kv: int(kv[0]))), separators=(",", ":")))
+    rec = {"at": _now(), "run_id": a.run_id, "mode": a.mode, "release": tag if assets else None, "assets": len(assets),
            "done_total": len(done), "pruned_releases": pruned, **tot}
     with open(RUNS, "a") as fh:
         fh.write(json.dumps(rec) + "\n")
@@ -196,12 +248,18 @@ def publish(a) -> int:
     return 0
 
 
+def expired(tag: str, created: datetime, now: datetime, days: int = KEEP_DAYS, reg_days: int = REG_KEEP_DAYS) -> bool:
+    if re.fullmatch(r"reg\d+", tag):
+        return created < now - timedelta(days=reg_days)
+    return bool(re.fullmatch(r"b\d+", tag)) and created < now - timedelta(days=days)
+
+
 def prune(days: int = KEEP_DAYS) -> int:
     rels = json.loads(_gh("release", "list", "--limit", "500", "--json", "tagName,createdAt") or "[]")
-    cut = datetime.now(timezone.utc) - timedelta(days=days)
+    now = datetime.now(timezone.utc)
     n = 0
     for r in rels:
-        if r["tagName"].startswith("b") and datetime.fromisoformat(r["createdAt"].replace("Z", "+00:00")) < cut:
+        if expired(r["tagName"], datetime.fromisoformat(r["createdAt"].replace("Z", "+00:00")), now, days):
             _gh("release", "delete", r["tagName"], "--yes", "--cleanup-tag", check=False)
             n += 1
     return n
@@ -226,6 +284,8 @@ def main(argv=None) -> int:
     a3.add_argument("--dist", default="dist")
     a3.add_argument("--run-id", required=True)
     a3.add_argument("--no-prune", action="store_true")
+    for sp in (a1, a2, a3):
+        sp.add_argument("--mode", choices=sorted(MODES), default="text")
     a = p.parse_args(argv)
     if a.cmd == "shard" and not 1 <= a.concurrency <= fetch.MAX_CONCURRENCY:
         p.error(f"--concurrency must be 1..{fetch.MAX_CONCURRENCY}")

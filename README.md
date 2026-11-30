@@ -16,9 +16,19 @@ listed companies on the Colombo Stock Exchange website, and extracts the text of
    (status only) so the next run continues where this one stopped; `state/runs.jsonl` logs each run's counts,
    HTTP error rate and throughput.
 
+## Shareholder-register pages (`registers.yml`)
+A second, smaller job for the interim statements listed in `state/register_targets.json` (filing id, ticker, CDN
+path and upload date only: public fields of the same feed). Each shard downloads the PDF, reads the text layer of
+the first 60 pages and keeps only the pages that hold the twenty-largest-shareholders table and the public-holding
+figures (`worker/register.py`; no OCR). Batches are encrypted with age exactly like the page-text batches, released
+as `reg<run id>` and kept 30 days; `state/register_done.json` records finished filing ids. Holder names are personal
+data: they exist in plain text only in the runner's scratch directory and inside the encrypted batches. The job
+shares the `extract` concurrency group, so the download limits below hold across both workflows.
+
 ## What is not here
 No extracted text, PDFs, prices, databases or analysis are ever committed or published in plain text. The
-repository holds only generic code, the age *public* key, and the done-list of filing ids. There are no secrets:
+repository holds only generic code, the age *public* key, the done-lists of filing ids and the register target
+list (public filing ids, tickers and paths). There are no secrets:
 the workflow uses only the repository's own `GITHUB_TOKEN`.
 
 ## Load on the exchange's servers
@@ -43,6 +53,7 @@ pip install --require-hashes -r requirements.lock      # plus apt: tesseract-ocr
 python -m pytest -q
 python -m worker plan --max-items 20
 python -m worker shard --index 0 --of 1 --budget-minutes 5
+python -m worker plan --mode register --max-items 20      # then shard/publish with --mode register
 ```
 
 MIT licence.
