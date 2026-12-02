@@ -12,7 +12,7 @@ listed companies on the Colombo Stock Exchange website, and extracts the text of
    (200 dpi, `--psm 6`). Per filing: `meta.json`, `pNNNN.txt` per page, `ocr/pNNNN.txt` per OCR'd page.
 3. **Publish** (`worker/run.py publish`): the per-shard output is packed into `tar.gz` batches and **encrypted with
    [age](https://age-encryption.org)** to the public key in `AGE_RECIPIENT`, then attached to a GitHub release
-   `b<run id>`. Releases are deleted after 7 days. `state/done.json` records which filing ids are finished
+   `b<run id>`. Releases are deleted after 21 days (register batches 30). `state/done.json` records which filing ids are finished
    (status only) so the next run continues where this one stopped; `state/runs.jsonl` logs each run's counts,
    HTTP error rate and throughput.
 

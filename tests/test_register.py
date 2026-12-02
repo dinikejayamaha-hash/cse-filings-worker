@@ -95,8 +95,8 @@ def test_register_targets_file_is_ids_and_paths_only():
 
 def test_release_expiry_by_kind():
     now = datetime(2026, 12, 31, tzinfo=timezone.utc)
-    assert run.expired("b123", now - timedelta(days=8), now)
-    assert not run.expired("b123", now - timedelta(days=6), now)
+    assert run.expired("b123", now - timedelta(days=22), now)
+    assert not run.expired("b123", now - timedelta(days=20), now)
     assert not run.expired("reg123", now - timedelta(days=8), now)
     assert run.expired("reg123", now - timedelta(days=31), now)
     assert not run.expired("v1.0", now - timedelta(days=400), now)
