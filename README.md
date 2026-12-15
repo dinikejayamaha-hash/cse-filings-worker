@@ -35,7 +35,7 @@ data), released as `dr<run id>` and kept 30 days; `state/daily_done.json` record
 Same `extract` concurrency group and download limits.
 
 ## What is not here
-No extracted text, PDFs, prices, databases or analysis are ever committed or published in plain text. The
+No extracted filing text, PDFs, databases or analysis are ever committed or published in plain text (the one exception: the exchange's own Daily Report text, released as is). The
 repository holds only generic code, the age *public* key, the done-lists of filing ids and the register target
 list (public filing ids, tickers and paths). There are no secrets:
 the workflow uses only the repository's own `GITHUB_TOKEN`.
