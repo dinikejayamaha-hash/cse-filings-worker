@@ -25,6 +25,15 @@ as `reg<run id>` and kept 30 days; `state/register_done.json` records finished f
 data: they exist in plain text only in the runner's scratch directory and inside the encrypted batches. The job
 shares the `extract` concurrency group, so the download limits below hold across both workflows.
 
+## CSE Daily Report archive (`daily.yml`)
+A third job for the exchange's Daily Report PDFs (`cdn.cse.lk/cmt/upload_cse_report_file/daily_report_<id>_<DD-MM-YYYY>.pdf`:
+per-security prices, volume and turnover). There is no archive listing and the id is a counter shared with other
+report uploads, so `python -m worker scan` walks the calendar with HEAD requests (ids just after the previous session
+found; holidays miss; 25 misses in a row end a walk) and keeps the found `{date: id}` pairs in `state/daily_index.json`.
+Shards convert each report with `pdftotext -layout`; batches are **plain** `tar.gz` (public market data, no personal
+data), released as `dr<run id>` and kept 30 days; `state/daily_done.json` records finished sessions (`yyyymmdd`).
+Same `extract` concurrency group and download limits.
+
 ## What is not here
 No extracted text, PDFs, prices, databases or analysis are ever committed or published in plain text. The
 repository holds only generic code, the age *public* key, the done-lists of filing ids and the register target

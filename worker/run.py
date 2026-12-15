@@ -27,7 +27,7 @@ from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import extract, fetch, listing, register
+from . import daily, extract, fetch, listing, register
 
 ROOT = Path(__file__).resolve().parents[1]
 DONE = ROOT / "state/done.json"
@@ -41,7 +41,9 @@ REG_TARGETS = ROOT / "state/register_targets.json"
 REG_DONE = ROOT / "state/register_done.json"
 REG_KEEP_DAYS = 30          # back-fill batches stay longer: the private ingest can be paused by its Actions quota
 MODES = {"text": {"done": DONE, "prefix": "b", "process": extract.process},
-         "register": {"done": REG_DONE, "prefix": "reg", "process": register.process}}
+         "register": {"done": REG_DONE, "prefix": "reg", "process": register.process},
+         # CSE Daily Report text: public market data (no personal data), published as plain tar.gz
+         "daily": {"done": daily.DONE, "prefix": "dr", "process": daily.process, "encrypt": False}}
 
 
 def _now() -> str:
@@ -88,6 +90,12 @@ def register_worklist(targets_path, done_path, max_items: int) -> tuple[list[dic
 
 
 def plan(a) -> int:
+    if a.mode == "daily":
+        wl, res = daily.worklist(a.index_file or daily.INDEX, daily.DONE, a.max_items)
+        json.dump(wl, open(a.out, "w"))
+        res["this_run"] = len(wl)
+        print(json.dumps(res))
+        return 0
     if a.mode == "register":
         wl, res = register_worklist(REG_TARGETS, REG_DONE, a.max_items)
         json.dump(wl, open(a.out, "w"))
@@ -99,21 +107,24 @@ def plan(a) -> int:
     return 0
 
 
-def _pack(work: Path, fids: list[int], dist: Path, stem: str, rcpt: str) -> list[str]:
-    """tar.gz chunks of finished filings, each encrypted with age; plaintext removed as soon as it is packed."""
+def _pack(work: Path, fids: list[int], dist: Path, stem: str, rcpt: str | None) -> list[str]:
+    """tar.gz chunks of finished filings, each encrypted with age (plaintext removed as soon as it is packed);
+    rcpt None (public market data only): the plain tar.gz is the asset."""
     names, chunk, size, k = [], [], 0, 0
 
     def flush():
         nonlocal chunk, size, k
         if not chunk:
             return
-        plain = work / f"{stem}-c{k}.tar.gz"
+        plain = (work if rcpt else dist) / f"{stem}-c{k}.tar.gz"
         with tarfile.open(plain, "w:gz") as t:
             for fid in chunk:
                 t.add(str(work / str(fid)), arcname=str(fid))
-        enc = dist / f"{stem}-c{k}.tar.gz.age"
-        subprocess.run(["age", "-r", rcpt, "-o", str(enc), str(plain)], check=True)
-        plain.unlink()
+        enc = plain
+        if rcpt:
+            enc = dist / f"{stem}-c{k}.tar.gz.age"
+            subprocess.run(["age", "-r", rcpt, "-o", str(enc), str(plain)], check=True)
+            plain.unlink()
         for fid in chunk:
             shutil.rmtree(work / str(fid), ignore_errors=True)
         names.append(enc.name)
@@ -134,7 +145,7 @@ def _pack(work: Path, fids: list[int], dist: Path, stem: str, rcpt: str) -> list
 def shard(a) -> int:
     t0 = time.time()
     deadline = t0 + a.budget_minutes * 60
-    rcpt = recipient()
+    rcpt = recipient() if MODES[a.mode].get("encrypt", True) else None
     items = json.load(open(a.worklist))[a.index::a.of]
     dist, work = Path(a.dist), Path(a.work)
     dist.mkdir(parents=True, exist_ok=True)
@@ -205,7 +216,7 @@ def _gh(*args, check=True) -> str:
 def publish(a) -> int:
     dist = Path(a.dist)
     mans = sorted(dist.rglob("manifest-*.json"))
-    assets = sorted(dist.rglob("*.tar.gz.age"))
+    assets = sorted(dist.rglob("*.tar.gz.age" if MODES[a.mode].get("encrypt", True) else "dr*.tar.gz"))
     done_path = MODES[a.mode]["done"]
     done = json.loads(done_path.read_text()) if done_path.exists() else {}
     tot = {"attempted": 0, "ok": 0, "final": 0, "retry": 0, "ocr_filings": 0, "requests": 0, "http_errors": 0,
@@ -233,11 +244,20 @@ def publish(a) -> int:
     tot["filings_per_hour"] = round(tot["attempted"] / tot["shard_seconds"] * 3600) if tot["shard_seconds"] else None
     tag = f"{MODES[a.mode]['prefix']}{a.run_id}"
     if assets:
-        title, days = ((f"Batch {a.run_id}", KEEP_DAYS) if a.mode == "text" else
-                       (f"Register batch {a.run_id}", REG_KEEP_DAYS))
+        title, days, what = {"text": (f"Batch {a.run_id}", KEEP_DAYS, "Encrypted page-text batches (age)"),
+                             "register": (f"Register batch {a.run_id}", REG_KEEP_DAYS,
+                                          "Encrypted page-text batches (age)"),
+                             "daily": (f"Daily report batch {a.run_id}", REG_KEEP_DAYS,
+                                       "CSE Daily Report text (pdftotext -layout), public market data")}[a.mode]
         _gh("release", "create", tag, *map(str, assets), "--title", title,
-            "--notes", f"Encrypted page-text batches (age). Removed after {days} days.", "--latest=false")
+            "--notes", f"{what}. Removed after {days} days.", "--latest=false")
     pruned = prune() if not a.no_prune else 0
+    if a.mode == "daily" and a.index_file and Path(a.index_file).exists():
+        j = json.loads(Path(a.index_file).read_text())       # validated: only {date: int id} and walk flags kept
+        w = j.get("walk") if isinstance(j.get("walk"), dict) else {}
+        w = {k: (v if isinstance(v, bool) else str(v)[:60]) for k, v in w.items()
+             if k in ("forward_stop", "forward_done", "backward_stop", "backward_done")}
+        daily.INDEX.write_text(json.dumps({"found": daily.valid_index(j), "walk": w}, indent=0, sort_keys=True))
     done_path.parent.mkdir(exist_ok=True)
     done_path.write_text(json.dumps(dict(sorted(done.items(), key=lambda kv: int(kv[0]))), separators=(",", ":")))
     rec = {"at": _now(), "run_id": a.run_id, "mode": a.mode, "release": tag if assets else None, "assets": len(assets),
@@ -249,7 +269,7 @@ def publish(a) -> int:
 
 
 def expired(tag: str, created: datetime, now: datetime, days: int = KEEP_DAYS, reg_days: int = REG_KEEP_DAYS) -> bool:
-    if re.fullmatch(r"reg\d+", tag):
+    if re.fullmatch(r"(?:reg|dr)\d+", tag):
         return created < now - timedelta(days=reg_days)
     return bool(re.fullmatch(r"b\d+", tag)) and created < now - timedelta(days=days)
 
@@ -280,15 +300,23 @@ def main(argv=None) -> int:
     a2.add_argument("--dist", default="dist")
     a2.add_argument("--work", default="work")
     a2.add_argument("--run-id", default="local")
+    a4 = sub.add_parser("scan")
+    a4.add_argument("--budget-minutes", type=float, default=60)
+    a4.add_argument("--out", default="daily_index.json")
     a3 = sub.add_parser("publish")
     a3.add_argument("--dist", default="dist")
     a3.add_argument("--run-id", required=True)
     a3.add_argument("--no-prune", action="store_true")
+    a3.add_argument("--index-file", help="daily mode: scanned index to validate and store in state/")
+    a1.add_argument("--index-file", help="daily mode: scanned index (default state/daily_index.json)")
     for sp in (a1, a2, a3):
         sp.add_argument("--mode", choices=sorted(MODES), default="text")
     a = p.parse_args(argv)
     if a.cmd == "shard" and not 1 <= a.concurrency <= fetch.MAX_CONCURRENCY:
         p.error(f"--concurrency must be 1..{fetch.MAX_CONCURRENCY}")
+    if a.cmd == "scan":
+        print(json.dumps(daily.scan(a.budget_minutes, a.out)))
+        return 0
     return {"plan": plan, "shard": shard, "publish": publish}[a.cmd](a)
 
 
