@@ -276,3 +276,45 @@ def process(item: dict, pdf: bytes, outdir: str, _ocr_seconds: float = 0) -> dic
     meta["seconds"] = round(time.time() - t0, 2)
     (d / "meta.json").write_text(json.dumps(meta))
     return meta
+
+
+VARIANTS = {
+    "base": lambda i, d: f"daily_report_{i}_{d:%d-%m-%Y}.pdf",
+    "nopad": lambda i, d: f"daily_report_{i}_{d.day}-{d.month}-{d.year}.pdf",
+    "iso": lambda i, d: f"daily_report_{i}_{d:%Y-%m-%d}.pdf",
+    "under": lambda i, d: f"daily_report_{i}_{d:%d_%m_%Y}.pdf",
+    "cap": lambda i, d: f"Daily_Report_{i}_{d:%d-%m-%Y}.pdf",
+    "yy": lambda i, d: f"daily_report_{i}_{d:%d-%m-%y}.pdf",
+    "compact": lambda i, d: f"daily_report_{i}_{d:%d%m%Y}.pdf",
+}
+
+
+def probe(spec: list[dict], budget_minutes: float = 60) -> dict:
+    """Read-only probe: for each {date, lo, hi, variants, dates_span} try every id in [lo, hi] under each name
+    variant for the date (and, with dates_span, under the base name for the following weekdays too). Also prints
+    the first entries of the cseDaily listing in full (public metadata) to find a numeric id field."""
+    t0 = time.time()
+    s = fetch.session()
+    out: dict = {"listing": {}}
+    for ep in ("cseDaily", "cseDailyNew"):
+        try:
+            j = s.post(API + ep, timeout=30).json()
+            out["listing"][ep] = json.dumps(j)[:3000]
+        except Exception as e:  # noqa: BLE001
+            out["listing"][ep] = type(e).__name__
+    p = Prober(t0 + budget_minutes * 60)
+    hits = []
+    for sp in spec:
+        d0 = date.fromisoformat(sp["date"])
+        dates = [d0] + [d for _, d in zip(range(sp.get("dates_span", 0)), _weekdays(d0, 1))]
+        for i in range(sp["lo"], sp["hi"] + 1):
+            if time.time() > p.deadline:
+                break
+            for v in sp.get("variants", ["base"]):
+                for d in (dates if v == "base" else [d0]):
+                    for folder in sp.get("folders", ["upload_cse_report_file/"]):
+                        u = "https://cdn.cse.lk/cmt/" + folder + VARIANTS[v](i, d)
+                        if p.exists(u):
+                            hits.append([i, d.isoformat(), v, folder])
+    out.update(hits=hits, codes=p.codes, http=p.th.stats, seconds=round(time.time() - t0))
+    return out

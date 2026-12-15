@@ -303,6 +303,9 @@ def main(argv=None) -> int:
     a4 = sub.add_parser("scan")
     a4.add_argument("--budget-minutes", type=float, default=60)
     a4.add_argument("--out", default="daily_index.json")
+    a5 = sub.add_parser("probe")
+    a5.add_argument("--spec", required=True, help="JSON list of {date, lo, hi, variants, dates_span, folders}")
+    a5.add_argument("--budget-minutes", type=float, default=60)
     a3 = sub.add_parser("publish")
     a3.add_argument("--dist", default="dist")
     a3.add_argument("--run-id", required=True)
@@ -314,6 +317,9 @@ def main(argv=None) -> int:
     a = p.parse_args(argv)
     if a.cmd == "shard" and not 1 <= a.concurrency <= fetch.MAX_CONCURRENCY:
         p.error(f"--concurrency must be 1..{fetch.MAX_CONCURRENCY}")
+    if a.cmd == "probe":
+        print(json.dumps(daily.probe(json.loads(a.spec), a.budget_minutes)))
+        return 0
     if a.cmd == "scan":
         print(json.dumps(daily.scan(a.budget_minutes, a.out)))
         return 0
