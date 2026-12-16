@@ -5,9 +5,9 @@ name: CSE daily report archive
 # `pdftotext -layout` and pack plain tar.gz batches (public data, no personal data: not encrypted). publish (the only
 # job that can write) validates the index, releases the batches as `dr<run id>` (kept 30 days) and commits
 # state/daily_index.json + state/daily_done.json. Same `extract` concurrency group and download limits as the others.
+# Dispatch only: probes of 15 Dec 2026 found this file naming on 2019 sessions only (ids 483-966, sparse), so a
+# scheduled walk would only add load on the exchange's CDN.
 on:
-  schedule:
-    - cron: "23 2-23/6 * * *"
   workflow_dispatch:
     inputs:
       max_items: { description: "Reports this run (all shards)", default: "4000" }
